@@ -7,6 +7,7 @@ from lyrics_transcriber.types import LyricsData, TranscriptionResult, Correction
 from lyrics_transcriber.transcribers.base_transcriber import BaseTranscriber
 from lyrics_transcriber.transcribers.audioshake import AudioShakeTranscriber, AudioShakeConfig
 from lyrics_transcriber.transcribers.whisper import WhisperTranscriber, WhisperConfig
+from lyrics_transcriber.transcribers.local_whisper import LocalWhisperTranscriber, LocalWhisperConfig
 from lyrics_transcriber.lyrics.base_lyrics_provider import BaseLyricsProvider, LyricsProviderConfig
 from lyrics_transcriber.lyrics.genius import GeniusProvider
 from lyrics_transcriber.lyrics.spotify import SpotifyProvider
@@ -205,6 +206,25 @@ class LyricsTranscriber:
             }
         else:
             self.logger.debug("Skipping Whisper transcriber - missing runpod_api_key or whisper_runpod_id")
+
+        # Try to initialize local Whisper if the module is available
+        try:
+            import whisper
+            self.logger.debug("Whisper module detected, initializing local Whisper transcriber")
+            transcribers["local_whisper"] = {
+                "instance": LocalWhisperTranscriber(
+                    cache_dir=self.output_config.cache_dir,
+                    config=LocalWhisperConfig(
+                        model=os.getenv("WHISPER_MODEL", "medium"),  # Allow model selection via env var
+                    ),
+                    logger=self.logger,
+                ),
+                "priority": 3,  # Local Whisper has lowest priority (after AudioShake and RunPod Whisper)
+            }
+        except ImportError:
+            self.logger.debug("Local Whisper module not available - install with: pip install openai-whisper")
+        except Exception as e:
+            self.logger.warning(f"Failed to initialize local Whisper transcriber: {e}")
 
         return transcribers
 

@@ -301,50 +301,83 @@ class SubtitlesGenerator:
             "Encoding",  #
         ]
 
-        # Get font settings from styles
+        # Get font settings from styles with defaults
         karaoke_styles = self.styles.get("karaoke", {})
-        font_path = karaoke_styles.get("font_path")
+        
+        # Define defaults for all style properties
+        defaults = {
+            "ass_name": "Karaoke",
+            "font": "Arial",
+            "font_path": karaoke_styles.get("font_path"),
+            "primary_color": "255,165,0",  # Orange
+            "secondary_color": "255,255,255",  # White
+            "outline_color": "0,0,0",  # Black
+            "back_color": "0,0,0",  # Black
+            "bold": True,
+            "italic": False,
+            "underline": False,
+            "strike_out": False,
+            "scale_x": 100,
+            "scale_y": 100,
+            "spacing": 0,
+            "angle": 0,
+            "border_style": 1,
+            "outline": 3,
+            "shadow": 0,
+            "margin_l": 0,
+            "margin_r": 0,
+            "margin_v": 100,
+            "encoding": 1,
+        }
+        
+        # Merge user styles with defaults
+        def get_style(key):
+            return karaoke_styles.get(key, defaults[key])
 
         style = Style()
 
         style.type = "Style"
-        style.Name = self.styles["karaoke"]["ass_name"]
-        style.Fontname = self.styles["karaoke"]["font"]
-        style.Fontpath = font_path
+        style.Name = get_style("ass_name")
+        style.Fontname = get_style("font")
+        style.Fontpath = get_style("font_path")
         style.Fontsize = fontsize
 
         style.Alignment = ALIGN_TOP_CENTER
 
-        # Convert color strings to tuples of integers
+        # Convert color strings to tuples of integers (R, G, B, Alpha)
         def parse_color(color_str):
-            return tuple(int(x.strip()) for x in color_str.split(","))
+            parts = [int(x.strip()) for x in color_str.split(",")]
+            # Ensure we have 4 values (R, G, B, A). If only 3, add alpha=255 (fully opaque)
+            if len(parts) == 3:
+                parts.append(255)
+            return tuple(parts)
 
-        style.PrimaryColour = parse_color(self.styles["karaoke"]["primary_color"])
-        style.SecondaryColour = parse_color(self.styles["karaoke"]["secondary_color"])
-        style.OutlineColour = parse_color(self.styles["karaoke"]["outline_color"])
-        style.BackColour = parse_color(self.styles["karaoke"]["back_color"])
+        style.PrimaryColour = parse_color(get_style("primary_color"))
+        style.SecondaryColour = parse_color(get_style("secondary_color"))
+        style.OutlineColour = parse_color(get_style("outline_color"))
+        style.BackColour = parse_color(get_style("back_color"))
 
         # Convert boolean strings to integers (-1 for True, 0 for False)
         def parse_bool(value):
             return -1 if value else 0
 
-        style.Bold = parse_bool(self.styles["karaoke"]["bold"])
-        style.Italic = parse_bool(self.styles["karaoke"]["italic"])
-        style.Underline = parse_bool(self.styles["karaoke"]["underline"])
-        style.StrikeOut = parse_bool(self.styles["karaoke"]["strike_out"])
+        style.Bold = parse_bool(get_style("bold"))
+        style.Italic = parse_bool(get_style("italic"))
+        style.Underline = parse_bool(get_style("underline"))
+        style.StrikeOut = parse_bool(get_style("strike_out"))
 
         # Convert numeric strings to appropriate types
-        style.ScaleX = int(self.styles["karaoke"]["scale_x"])
-        style.ScaleY = int(self.styles["karaoke"]["scale_y"])
-        style.Spacing = int(self.styles["karaoke"]["spacing"])
-        style.Angle = float(self.styles["karaoke"]["angle"])
-        style.BorderStyle = int(self.styles["karaoke"]["border_style"])
-        style.Outline = int(self.styles["karaoke"]["outline"])
-        style.Shadow = int(self.styles["karaoke"]["shadow"])
-        style.MarginL = int(self.styles["karaoke"]["margin_l"])
-        style.MarginR = int(self.styles["karaoke"]["margin_r"])
-        style.MarginV = int(self.styles["karaoke"]["margin_v"])
-        style.Encoding = int(self.styles["karaoke"]["encoding"])
+        style.ScaleX = int(get_style("scale_x"))
+        style.ScaleY = int(get_style("scale_y"))
+        style.Spacing = int(get_style("spacing"))
+        style.Angle = float(get_style("angle"))
+        style.BorderStyle = int(get_style("border_style"))
+        style.Outline = int(get_style("outline"))
+        style.Shadow = int(get_style("shadow"))
+        style.MarginL = int(get_style("margin_l"))
+        style.MarginR = int(get_style("margin_r"))
+        style.MarginV = int(get_style("margin_v"))
+        style.Encoding = int(get_style("encoding"))
 
         a.add_style(style)
 

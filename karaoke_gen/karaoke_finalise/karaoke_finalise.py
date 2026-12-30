@@ -81,7 +81,8 @@ class KaraokeFinalise:
         if self.log_level == logging.DEBUG:
             self.ffmpeg_base_command += " -loglevel verbose"
         else:
-            self.ffmpeg_base_command += " -loglevel fatal"
+            # Use 'info' level to show encoding progress, not 'fatal'
+            self.ffmpeg_base_command += " -loglevel info"
 
         self.dry_run = dry_run
         self.instrumental_format = instrumental_format
@@ -153,13 +154,11 @@ class KaraokeFinalise:
         # MP4 output flags for better compatibility and streaming
         self.mp4_flags = "-pix_fmt yuv420p -movflags +faststart+frag_keyframe+empty_moov"
 
-        # Update ffmpeg base command to include -y if non-interactive
-        if self.non_interactive:
-            self.ffmpeg_base_command += " -y"
+        # Always add -y flag to force overwrite without prompting (prevents hangs)
+        self.ffmpeg_base_command += " -y"
 
         # Detect and configure hardware acceleration
-        # TODO: Re-enable this once we figure out why the resulting MP4s are 10x larger than when encoded with x264...
-        self.nvenc_available = False # self.detect_nvenc_support()
+        self.nvenc_available = self.detect_nvenc_support()
         self.configure_hardware_acceleration()
 
     def check_input_files_exist(self, base_name, with_vocals_file, instrumental_audio_file):
@@ -680,6 +679,18 @@ class KaraokeFinalise:
             or (f.endswith(".wav") and f.rsplit(".", 1)[0] not in flac_files)
             or (f.endswith(".mp3") and f.rsplit(".", 1)[0] not in flac_files and f.rsplit(".", 1)[0] not in wav_files)
         ]
+        
+        # CRITICAL: Remove PADDED versions - we need UNPADDED instrumental for video remuxing
+        # When countdown padding is used, the video rendering adjusts lyric timings (e.g., first lyric at 3s instead of 0s)
+        # The video timing adjustment IS the "padding" - so we need unpadded audio that starts at 0s
+        # Padded instrumental files are only needed for CDG generation where timing isn't baked into the format
+        padded_files = [f for f in filtered_files if "(Padded)" in f]
+        if padded_files:
+            self.logger.info(
+                f"Found {len(padded_files)} padded instrumental(s). "
+                f"Removing them as video was rendered with countdown-adjusted timings and needs unpadded audio."
+            )
+            filtered_files = [f for f in filtered_files if "(Padded)" not in f]
 
         self.logger.debug(f"Filtered instrumental files: {filtered_files}")
 
@@ -763,7 +774,7 @@ class KaraokeFinalise:
     def execute_command(self, command, description):
         """Execute a shell command and log the output. For general commands (rclone, etc.)"""
         self.logger.info(f"{description}")
-        self.logger.debug(f"Executing command: {command}")
+        self.logger.info(f"Running: {command}")
         
         if self.dry_run:
             self.logger.info(f"DRY RUN: Would execute: {command}")
@@ -804,32 +815,21 @@ class KaraokeFinalise:
 
     def remux_with_instrumental(self, with_vocals_file, instrumental_audio, output_file):
         """Remux the video with instrumental audio to create karaoke version"""
-        # Safety net: If countdown padding was applied to vocals, ensure instrumental is padded too
-        actual_instrumental = instrumental_audio
-        if self.countdown_padding_seconds and self.countdown_padding_seconds > 0:
-            # Check if the instrumental file is already padded (has "(Padded)" in name)
-            if "(Padded)" not in instrumental_audio:
-                self.logger.warning(
-                    f"Countdown padding ({self.countdown_padding_seconds}s) was applied to vocals, "
-                    f"but instrumental doesn't appear to be padded. Creating padded version..."
-                )
-                # Create a padded version of the instrumental
-                base, ext = os.path.splitext(instrumental_audio)
-                padded_instrumental = f"{base} (Padded){ext}"
-                
-                if not os.path.exists(padded_instrumental):
-                    self._pad_audio_file(instrumental_audio, padded_instrumental, self.countdown_padding_seconds)
-                    self.logger.info(f"Created padded instrumental: {padded_instrumental}")
-                
-                actual_instrumental = padded_instrumental
-            else:
-                self.logger.info(f"Using already-padded instrumental: {instrumental_audio}")
+        # When countdown padding is used, the video is rendered with adjusted lyric timings
+        # (e.g., first lyric at 3s instead of 0s). The timing adjustment IS the padding.
+        # Therefore, we MUST use UNPADDED instrumental audio that starts at 0s to sync with the video.
+        if "(Padded)" in instrumental_audio:
+            self.logger.warning(
+                f"Selected instrumental appears to be padded: {instrumental_audio}. "
+                f"This may cause sync issues. Video was rendered with countdown-adjusted timings "
+                f"and needs unpadded audio."
+            )
         
         # This operation is primarily I/O bound (remuxing), so hardware acceleration doesn't provide significant benefit
-        # Keep the existing approach but use the new execute method
+        # Use AAC codec for MP4 compatibility (MP4 containers don't support PCM audio)
         ffmpeg_command = (
             f'{self.ffmpeg_base_command} -an -i "{with_vocals_file}" '
-            f'-vn -i "{actual_instrumental}" -c:v copy -c:a pcm_s16le "{output_file}"'
+            f'-vn -i "{instrumental_audio}" -c:v copy -c:a {self.aac_codec} -ar 48000 "{output_file}"'
         )
         self.execute_command(ffmpeg_command, "Remuxing video with instrumental audio")
 
@@ -850,23 +850,24 @@ class KaraokeFinalise:
         self.execute_command_with_fallback(gpu_command, cpu_command, "Converting MOV video to MP4")
 
     def encode_lossless_mp4(self, title_mov_file, karaoke_mp4_file, env_mov_input, ffmpeg_filter, output_file):
-        """Create the final MP4 with PCM audio (lossless) using hardware acceleration when available"""
+        """Create the final MP4 with high-quality AAC audio using hardware acceleration when available"""
+        # MP4 containers don't support PCM, use high-bitrate AAC for near-lossless quality
         # Hardware-accelerated version
         gpu_command = (
             f"{self.ffmpeg_base_command} {self.hwaccel_decode_flags} -i {title_mov_file} "
             f"{self.hwaccel_decode_flags} -i {karaoke_mp4_file} {env_mov_input} "
             f'{ffmpeg_filter} -map "[outv]" -map "[outa]" -c:v {self.video_encoder} '
-            f'{self.get_nvenc_quality_settings("lossless")} -c:a pcm_s16le {self.mp4_flags} "{output_file}"'
+            f'{self.get_nvenc_quality_settings("lossless")} -c:a {self.aac_codec} -b:a 320k {self.mp4_flags} "{output_file}"'
         )
         
         # Software fallback version
         cpu_command = (
             f"{self.ffmpeg_base_command} -i {title_mov_file} -i {karaoke_mp4_file} {env_mov_input} "
-            f'{ffmpeg_filter} -map "[outv]" -map "[outa]" -c:v libx264 -c:a pcm_s16le '
+            f'{ffmpeg_filter} -map "[outv]" -map "[outa]" -c:v libx264 -c:a {self.aac_codec} -b:a 320k '
             f'{self.mp4_flags} "{output_file}"'
         )
         
-        self.execute_command_with_fallback(gpu_command, cpu_command, "Creating MP4 version with PCM audio")
+        self.execute_command_with_fallback(gpu_command, cpu_command, "Creating MP4 version with high-quality AAC audio")
 
     def encode_lossy_mp4(self, input_file, output_file):
         """Create MP4 with AAC audio (lossy, for wider compatibility)"""
@@ -1663,7 +1664,7 @@ class KaraokeFinalise:
         
         # Try GPU-accelerated command first if available
         if self.nvenc_available and gpu_command != cpu_command:
-            self.logger.debug(f"Attempting hardware-accelerated encoding: {gpu_command}")
+            self.logger.info(f"Attempting GPU encoding: {gpu_command}")
             try:
                 result = subprocess.run(gpu_command, shell=True, capture_output=True, text=True, timeout=300)
                 
@@ -1674,10 +1675,10 @@ class KaraokeFinalise:
                     self.logger.warning(f"✗ Hardware acceleration failed (exit code {result.returncode})")
                     self.logger.warning(f"GPU Command: {gpu_command}")
                     
-                    # If we didn't get detailed error info and using fatal loglevel, try again with verbose logging
-                    if (not result.stderr or len(result.stderr.strip()) < 10) and "-loglevel fatal" in gpu_command:
+                    # Log stderr/stdout for debugging
+                    if (not result.stderr or len(result.stderr.strip()) < 10) and "-loglevel info" in gpu_command:
                         self.logger.warning("Empty error output detected, retrying with verbose logging...")
-                        verbose_gpu_command = gpu_command.replace("-loglevel fatal", "-loglevel error")
+                        verbose_gpu_command = gpu_command.replace("-loglevel info", "-loglevel verbose")
                         try:
                             verbose_result = subprocess.run(verbose_gpu_command, shell=True, capture_output=True, text=True, timeout=300)
                             self.logger.warning(f"Verbose GPU Command: {verbose_gpu_command}")
@@ -1704,7 +1705,7 @@ class KaraokeFinalise:
                 self.logger.warning(f"✗ Hardware acceleration failed with exception: {e}, falling back to software encoding")
         
         # Use CPU command (either as fallback or primary method)
-        self.logger.debug(f"Running software encoding: {cpu_command}")
+        self.logger.info(f"Running software encoding: {cpu_command}")
         try:
             result = subprocess.run(cpu_command, shell=True, capture_output=True, text=True, timeout=600)
             
@@ -1757,7 +1758,24 @@ class KaraokeFinalise:
             if not os.path.isfile(self.selected_instrumental_file):
                 raise Exception(f"Selected instrumental file not found: {self.selected_instrumental_file}")
             instrumental_audio_file = self.selected_instrumental_file
-            self.logger.info(f"Using pre-selected instrumental file: {instrumental_audio_file}")
+            
+            # CRITICAL: If pre-selected file is padded, use unpadded version instead
+            # Video was rendered with countdown-adjusted timings, so needs unpadded audio
+            if "(Padded)" in instrumental_audio_file:
+                unpadded_version = instrumental_audio_file.replace(" (Padded)", "")
+                if os.path.isfile(unpadded_version):
+                    self.logger.info(
+                        f"Pre-selected file is padded: {instrumental_audio_file}. "
+                        f"Using unpadded version instead: {unpadded_version}"
+                    )
+                    instrumental_audio_file = unpadded_version
+                else:
+                    self.logger.warning(
+                        f"Pre-selected file is padded but unpadded version not found: {unpadded_version}. "
+                        f"This may cause sync issues. Video needs unpadded audio."
+                    )
+            else:
+                self.logger.info(f"Using pre-selected instrumental file: {instrumental_audio_file}")
         else:
             self.logger.info("No instrumental file pre-selected, searching for instrumental files...")
             instrumental_audio_file = self.choose_instrumental_audio_file(base_name)
